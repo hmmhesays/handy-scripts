@@ -29,6 +29,9 @@
  *                          once and saved, so every resume follows the same order and
  *                          starts at the package that failed. Delete
  *                          <out>/.repoclone/shuffle.seed for a new order.
+ *   --progress             Force the live progress bar on (it is shown automatically
+ *                          when stderr is a terminal).
+ *   --no-progress          Never show the progress bar.
  *   --help                 Show this help.
  *
  * Exit codes:
@@ -62,7 +65,8 @@ final class CloneFailure extends RuntimeException {}
 
 $opts = getopt('', [
     'url:', 'out:', 'delay:', 'jitter:', 'seed:',
-    'connect-timeout:', 'stall-timeout:', 'user-agent:', 'shuffle', 'help',
+    'connect-timeout:', 'stall-timeout:', 'user-agent:', 'shuffle',
+    'progress', 'no-progress', 'help',
 ]);
 
 const UA_PRESETS = [
@@ -84,6 +88,9 @@ $cfg = [
     'stall_timeout'   => (int)($opts['stall-timeout'] ?? 60),
     'user_agent'      => (string)($opts['user-agent'] ?? 'yum'),
     'shuffle'         => isset($opts['shuffle']),
+    // Progress bar: on when stderr is a terminal, unless forced either way.
+    'progress'        => isset($opts['no-progress']) ? false
+                         : (isset($opts['progress']) || stream_isatty(STDERR)),
 ];
 $cfg['user_agent'] = UA_PRESETS[strtolower($cfg['user_agent'])] ?? $cfg['user_agent'];
 if (trim($cfg['user_agent']) === '') {
@@ -132,6 +139,7 @@ final class Cloner
     private int $seeded = 0;
     private int $adopted = 0;
     private ?CurlHandle $curl = null;
+    private bool $progressShown = false;
 
     public function __construct(array $cfg, string $stateDir)
     {
@@ -306,12 +314,14 @@ final class Cloner
         $ch = $this->curl();
         curl_setopt($ch, CURLOPT_URL, $url);
         curl_setopt($ch, CURLOPT_FILE, $fh);
+        $this->attachProgress($ch, $size);
 
         $this->requests++;
         $ok = curl_exec($ch);
         $code = (int)curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
         $err = curl_error($ch);
         $errno = curl_errno($ch);
+        $this->clearProgress();
 
         fflush($fh);
         if (function_exists('fsync')) {
@@ -340,6 +350,64 @@ final class Cloner
         if (!rename($part, $dest)) {
             @unlink($part);
             fail("cannot rename $part to $dest");
+        }
+    }
+
+    /**
+     * Live progress line on stderr, redrawn in place with \r. Uses curl's
+     * transfer-info callback (CURLOPT_XFERINFOFUNCTION on PHP 8.2+,
+     * CURLOPT_PROGRESSFUNCTION on 8.0/8.1). Shown only when stderr is a
+     * terminal, so redirected logs never fill up with \r frames.
+     */
+    private function attachProgress(CurlHandle $ch, ?int $expected): void
+    {
+        $opt = defined('CURLOPT_XFERINFOFUNCTION') ? CURLOPT_XFERINFOFUNCTION : CURLOPT_PROGRESSFUNCTION;
+
+        if (!$this->cfg['progress']) {
+            curl_setopt($ch, CURLOPT_NOPROGRESS, true);
+            return;
+        }
+
+        $start = microtime(true);
+        $last = 0.0;
+        $lastBytes = -1;
+        curl_setopt($ch, CURLOPT_NOPROGRESS, false);
+        curl_setopt($ch, $opt, function ($ch, $dlTotal, $dlNow) use ($start, $expected, &$last, &$lastBytes): int {
+            $now = microtime(true);
+            $finished = $dlTotal > 0 && $dlNow >= $dlTotal;
+            if ($finished ? $dlNow === $lastBytes : $now - $last < 0.25) {
+                return 0; // redraw at most 4x/second; draw the final frame exactly once
+            }
+            $last = $now;
+            $lastBytes = $dlNow;
+
+            $total = $dlTotal > 0 ? (int)$dlTotal : ($expected ?? 0);
+            $elapsed = max($now - $start, 0.001);
+            $rate = $dlNow / $elapsed;
+
+            $line = '  ' . human((int)$dlNow);
+            if ($total > 0) {
+                $pct = min(100, $dlNow * 100 / $total);
+                $width = 30;
+                $fill = (int)round($pct / 100 * $width);
+                $line = sprintf('  [%s%s] %5.1f%%  %s / %s', str_repeat('#', $fill),
+                    str_repeat('.', $width - $fill), $pct, human((int)$dlNow), human($total));
+            }
+            $line .= sprintf('  %s/s', human((int)$rate));
+            if ($total > 0 && $rate > 0 && $dlNow < $total) {
+                $line .= '  ETA ' . duration((int)(($total - $dlNow) / $rate));
+            }
+            fwrite(STDERR, "\r\033[K" . $line);
+            $this->progressShown = true;
+            return 0; // non-zero would abort the transfer
+        });
+    }
+
+    private function clearProgress(): void
+    {
+        if ($this->progressShown) {
+            fwrite(STDERR, "\r\033[K");
+            $this->progressShown = false;
         }
     }
 
@@ -591,6 +659,14 @@ function human(int $bytes): string
         $i++;
     }
     return $i ? sprintf('%.1f %s', $n, $u[$i]) : "$bytes B";
+}
+
+function duration(int $sec): string
+{
+    if ($sec >= 3600) {
+        return sprintf('%dh%02dm', intdiv($sec, 3600), intdiv($sec % 3600, 60));
+    }
+    return sprintf('%d:%02d', intdiv($sec, 60), $sec % 60);
 }
 
 function fail(string $msg): never
