@@ -330,9 +330,10 @@ final class Cloner
 
         if ($csumType !== null) {
             $item = ['csum_type' => $csumType, 'csum' => $csum, 'size' => $size];
+            $why = '';
             if (!$this->verify($part, $item, $why)) {
                 @unlink($part);
-                $this->stop(EXIT_VERIFY, $href, $why);
+                $this->stop(EXIT_VERIFY, $href, $why !== '' ? $why : 'checksum verification failed');
             }
         }
 
@@ -378,7 +379,7 @@ final class Cloner
         return $this->curl;
     }
 
-    private function verify(string $file, array $item, ?string &$why = null): bool
+    private function verify(string $file, array $item, string &$why = ''): bool
     {
         if ($item['size'] !== null) {
             clearstatcache(true, $file);
@@ -390,7 +391,9 @@ final class Cloner
         }
         $hash = hash_file($item['csum_type'], $file);
         if ($hash === false || !hash_equals(strtolower($item['csum']), $hash)) {
-            $why = "{$item['csum_type']} mismatch: expected {$item['csum']}, got $hash";
+            $why = $hash === false
+                ? "cannot read $file to compute {$item['csum_type']}"
+                : "{$item['csum_type']} mismatch: expected {$item['csum']}, got $hash";
             return false;
         }
         return true;
