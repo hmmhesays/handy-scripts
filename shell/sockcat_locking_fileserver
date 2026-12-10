@@ -1,0 +1,101 @@
+#!/bin/sh
+# Minimal static file server handler for socat.
+#   socat -T 10 TCP-LISTEN:8080,reuseaddr,fork EXEC:"./handler.sh /srv/www"
+# Send "Accept: md5" or "Accept: sha256" to get the hex digest instead.
+# Send "X-Header-Lock: name" to also hold a shared lock on <lock_dir>/name
+# while the file is served (waits up to 10s if a writer holds it).
+# <lock_dir> defaults to the document root.
+#   socat ... EXEC:"./handler.sh /srv/www /var/lock/www"
+# Needs: socat, flock (util-linux or busybox), md5sum/sha256sum. Linux only.
+
+set -f                      # no globbing (Accept: */* would expand!)
+root=${1:?usage: handler.sh <document_root> [lock_dir]}
+lockdir=${2:-$root}
+cr=$(printf '\r')
+
+respond() {                 # status, content-type, content-length
+    printf 'HTTP/1.0 %s\r\nContent-Type: %s\r\nContent-Length: %s\r\n\r\n' "$1" "$2" "$3"
+}
+fail() { respond "$1" text/plain $(( ${#2} + 1 )); printf '%s\n' "$2"; exit 0; }
+
+read -r method path _
+path=${path%"$cr"}
+
+# Headers: first md5/sha256 token from Accept, and X-Header-Lock
+algo=
+lock=
+while IFS= read -r line; do
+    line=${line%"$cr"}
+    [ -z "$line" ] && break
+    name=$(printf '%s' "${line%%:*}" | tr 'A-Z' 'a-z')
+    value=${line#*:}
+    value=${value#"${value%%[! 	]*}"}          # trim leading spaces/tabs
+    value=${value%"${value##*[! 	]}"}          # trim trailing spaces/tabs
+    case $name in
+        accept)
+            for t in $(printf '%s\n' "$value" | tr 'A-Z,' 'a-z '); do
+                t=${t%%;*}
+                case $t in md5|sha256) algo=${algo:-$t} ;; esac
+            done ;;
+        x-header-lock)
+            lock=$value ;;
+    esac
+done
+
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] [Request] $method $path ${algo:+($algo)} ${lock:+[lock: $lock]}" >&2
+
+[ "$method" = GET ] || fail "405 Method Not Allowed" "Only GET supported."
+case $path in
+    /*) ;;
+    *) fail "400 Bad Request" "Bad request." ;;
+esac
+case $path in *..*) fail "403 Forbidden" "Access denied." ;; esac
+[ "$path" = / ] && path=/index.html
+
+file=$root$path
+[ -f "$file" ] || fail "404 Not Found" "File not found."
+
+# Optional lock named by the client. The name is kept inside lock_dir
+# (no "..", no absolute paths) and must be an existing regular file, so
+# a client can't make us open devices, FIFOs or files elsewhere.
+# Taken before the per-file lock so readers and writers always lock in
+# the same order. Held on fd 4 until the script exits.
+if [ -n "$lock" ]; then
+    case $lock in
+        /*|*..*) fail "400 Bad Request" "Invalid lock name." ;;
+    esac
+    lockfile=$lockdir/$lock
+    [ -f "$lockfile" ] || fail "412 Precondition Failed" "Lock file not found."
+    exec 4< "$lockfile" || fail "412 Precondition Failed" "Lock file not found."
+    flock -s -w 10 4 || fail "503 Service Unavailable" "Timed out waiting for lock."
+fi
+
+# Open the file on fd 3 and take a shared lock (same flock(2) lock the
+# C server uses). Everything below reads through fd 3, so it all sees
+# the locked file even if the path is renamed over meanwhile. The lock
+# is released when the script exits.
+exec 3< "$file" || fail "404 Not Found" "File not found."
+flock -s 3 || fail "500 Internal Server Error" "Failed to lock file."
+
+if [ -n "$algo" ]; then
+    hash=$(${algo}sum <&3 | cut -d' ' -f1)
+    respond "200 OK" text/plain $(( ${#hash} + 1 ))
+    printf '%s\n' "$hash"
+else
+    case $(printf '%s' "${file##*/}" | tr 'A-Z' 'a-z') in
+        *.html|*.htm) type=text/html ;;
+        *.css)  type=text/css ;;
+        *.js)   type=application/javascript ;;
+        *.json) type=application/json ;;
+        *.jpg|*.jpeg) type=image/jpeg ;;
+        *.png)  type=image/png ;;
+        *.gif)  type=image/gif ;;
+        *.svg)  type=image/svg+xml ;;
+        *.txt)  type=text/plain ;;
+        *)      type=application/octet-stream ;;
+    esac
+    # /dev/fd/3 reopens the same locked file from the start (Linux), so
+    # measuring the size doesn't move fd 3's read position.
+    respond "200 OK" "$type" "$(wc -c < /dev/fd/3 | tr -d ' ')"
+    cat <&3
+fi
