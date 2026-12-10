@@ -34,6 +34,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
 #include <strings.h>
 #include <stdint.h>
 #include <signal.h>
@@ -55,13 +56,28 @@ typedef struct {
     char docroot[1024];
 } client_args;
 
-char *timestamp(void) {
-    static char buf[64];
+/* All logging goes through log_msg(): the lock covers formatting the
+ * timestamp and printing the line, so concurrent threads can't garble
+ * each other's output. Each line is flushed immediately. */
+static pthread_mutex_t log_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void log_msg(FILE *out, const char *fmt, ...) {
+    char ts[32];
+    struct tm tm_info;
     time_t now = time(NULL);
-    struct tm *tm_info = localtime(&now);
-    strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", tm_info);
-    return buf;
+    localtime_r(&now, &tm_info);
+    strftime(ts, sizeof(ts), "%Y-%m-%d %H:%M:%S", &tm_info);
+
+    va_list ap;
+    va_start(ap, fmt);
+    pthread_mutex_lock(&log_lock);
+    fprintf(out, "[%s] ", ts);
+    vfprintf(out, fmt, ap);
+    fflush(out);
+    pthread_mutex_unlock(&log_lock);
+    va_end(ap);
 }
+
 void join_path(char *dest, const char *docroot, const char *url_path, size_t maxlen) {
     if (docroot[strlen(docroot) - 1] == '/')
         snprintf(dest, maxlen, "%s%s", docroot, url_path[0] == '/' ? url_path + 1 : url_path);
@@ -306,8 +322,7 @@ static int open_locked(int client_fd, const char *fullpath) {
 void serve_file1(int client_fd, const char *filepath) {
     int fd = open(filepath, O_RDONLY);
     if (fd < 0) {
-        printf("[%s] [Response] 404 %s\n", timestamp(), filepath);
-        fflush(stdout);
+        log_msg(stdout, "[Response] 404 %s\n", filepath);
         dprintf(client_fd,
             "HTTP/1.0 404 Not Found\r\nContent-Type: text/plain\r\n\r\nFile not found.\n");
         return;
@@ -317,8 +332,7 @@ void serve_file1(int client_fd, const char *filepath) {
     fstat(fd, &st);
     const char *mime = get_mime_type(filepath);
 
-    printf("[%s] [Response] 200 %s (%s)\n", timestamp(), filepath, mime);
-    fflush(stdout);
+    log_msg(stdout, "[Response] 200 %s (%s)\n", filepath, mime);
 
     dprintf(client_fd,
         "HTTP/1.0 200 OK\r\nContent-Length: %lld\r\nContent-Type: %s\r\n\r\n",
@@ -385,9 +399,8 @@ void serve_hash(int client_fd, const char *fullpath, enum hash_algo algo) {
     char hex[65];
     size_t hex_len = hash_final_hex(&ctx, hex);
 
-    printf("[%s] [Response] 200 %s %s %s\n", timestamp(),
+    log_msg(stdout, "[Response] 200 %s %s %s\n",
            algo == HASH_MD5 ? "md5" : "sha256", fullpath, hex);
-    fflush(stdout);
 
     dprintf(client_fd,
         "HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %lu\r\n\r\n%s\n",
@@ -405,7 +418,7 @@ void *handle_client_thread(void *arg) {
     free(cargs);
 
     if (docroot == NULL) {
-        fprintf(stderr, "[%s] [Error] Failed to copy docroot.\n", timestamp());
+        log_msg(stderr, "[Error] Failed to copy docroot.\n");
         close(client_fd);
         return NULL;
     }
@@ -430,15 +443,13 @@ void *handle_client_thread(void *arg) {
 
     char method[8], path[1024];
     if (sscanf(buf, "%7s %1023s", method, path) != 2) {
-        fprintf(stderr, "[%s] [Malformed Request]\n", timestamp());
-        fflush(stderr);
+        log_msg(stderr, "[Malformed Request]\n");
         free((void *)docroot); // Free docroot before returning
         close(client_fd);
         return NULL;
     }
 
-    printf("[%s] [Request] %s %s\n", timestamp(), method, path);
-    fflush(stdout);
+    log_msg(stdout, "[Request] %s %s\n", method, path);
 
     if (strcmp(method, "GET") != 0) {
         dprintf(client_fd,
@@ -460,8 +471,7 @@ void *handle_client_thread(void *arg) {
 
     char fullpath[2048];
     join_path(fullpath, docroot, path, sizeof(fullpath));
-    printf("[%s] [DEBUG] Full path resolved: %s\n", timestamp(), fullpath);
-    fflush(stdout);
+    log_msg(stdout, "[DEBUG] Full path resolved: %s\n", fullpath);
 
     enum hash_algo algo = requested_hash(buf);
     if (algo != HASH_NONE)
@@ -506,7 +516,7 @@ int main(int argc, char *argv[]) {
     if (listen(server_fd, 10) < 0)
         perror("listen"), exit(1);
 
-    printf("[%s] Server listening on %s:%d\n", timestamp(), host, port);
+    log_msg(stdout, "Server listening on %s:%d\n", host, port);
 
     while (1) {
         int client_fd = accept(server_fd, NULL, NULL);
