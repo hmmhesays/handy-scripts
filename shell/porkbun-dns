@@ -1,0 +1,138 @@
+
+#!/bin/sh
+
+set -eu
+
+# Porkbun API credentials
+dns_porkbun_key="pk1_YOUR_API_KEY"
+dns_porkbun_secret="sk1_YOUR_SECRET_KEY"
+
+api_url="https://api.porkbun.com/api/json/v3"
+
+# Usage: ./porkbun-dns.sh example.com www 192.0.2.10
+domain="${1:?Usage: $0 domain subdomain ip}"
+subdomain="${2:?Usage: $0 domain subdomain ip}"
+ip="${3:?Usage: $0 domain subdomain ip}"
+
+ttl=600
+
+# Dependencies
+for cmd in curl jq; do
+    command -v "$cmd" >/dev/null 2>&1 || {
+        echo "ERROR: $cmd is required" >&2
+        exit 1
+    }
+done
+
+# Apex record uses an empty name.
+if [ "$subdomain" = "@" ]; then
+    subdomain=""
+fi
+
+# Construct fully qualified hostname for comparison.
+if [ -z "$subdomain" ]; then
+    hostname="$domain"
+else
+    hostname="${subdomain}.${domain}"
+fi
+
+# Porkbun API POST helper
+api_post() {
+    endpoint="$1"
+    payload="$2"
+
+    response=$(curl -4 -fsS \
+        --connect-timeout 10 \
+        --max-time 30 \
+        -X POST "${api_url}/${endpoint}" \
+        -H "Content-Type: application/json" \
+        -d "$payload") || {
+            echo "ERROR: Porkbun API request failed" >&2
+            return 1
+        }
+
+    status=$(printf '%s' "$response" | jq -r '.status // "ERROR"')
+
+    if [ "$status" != "SUCCESS" ]; then
+        echo "ERROR: Porkbun API request failed: $response" >&2
+        return 1
+    fi
+
+    printf '%s' "$response"
+}
+
+# Authentication payload
+auth=$(jq -cn \
+    --arg key "$dns_porkbun_key" \
+    --arg secret "$dns_porkbun_secret" \
+    '{apikey:$key, secretapikey:$secret}')
+
+# Retrieve DNS records
+records=$(api_post "dns/retrieve/${domain}" "$auth")
+
+# Find all matching A records
+matching_records=$(printf '%s' "$records" | jq -c \
+    --arg name "$hostname" \
+    '.records[] | select(.type == "A" and .name == $name)')
+
+record_id=""
+record_found=0
+old_ip=""
+
+# Loop through every matching A record
+if [ -n "$matching_records" ]; then
+    while IFS= read -r record; do
+        record_found=1
+
+        current_ip=$(printf '%s' "$record" | jq -r '.content')
+
+        # Desired IP already exists; nothing to do.
+        if [ "$current_ip" = "$ip" ]; then
+            echo "Unchanged: ${hostname} already has A record ${ip}"
+            exit 0
+        fi
+
+        # Remember the first record for updating.
+        if [ -z "$record_id" ]; then
+            record_id=$(printf '%s' "$record" | jq -r '.id')
+            old_ip="$current_ip"
+        fi
+    done <<EOF
+$matching_records
+EOF
+fi
+
+if [ "$record_found" -eq 0 ]; then
+
+    # No matching A records: create one.
+    echo "Creating A record: ${hostname} -> ${ip}"
+
+    payload=$(jq -cn \
+        --argjson auth "$auth" \
+        --arg name "$subdomain" \
+        --arg ip "$ip" \
+        --arg ttl "$ttl" \
+        '$auth + {name:$name, type:"A", content:$ip, ttl:$ttl}')
+
+    api_post "dns/create/${domain}" "$payload" >/dev/null
+
+    echo "Created successfully."
+
+else
+
+    # Matching A records exist but none have the desired IP.
+    echo "Updating A record: ${hostname}"
+    echo "  Old IP: $old_ip"
+    echo "  New IP: $ip"
+
+    payload=$(jq -cn \
+        --argjson auth "$auth" \
+        --arg name "$subdomain" \
+        --arg ip "$ip" \
+        '$auth + {name:$name, type:"A", content:$ip}')
+
+    api_post "dns/edit/${domain}/${record_id}" "$payload" >/dev/null
+
+    echo "Updated successfully."
+
+fi

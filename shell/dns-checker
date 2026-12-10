@@ -1,0 +1,26 @@
+#!/bin/bash
+
+function nslookup_check() {
+i=0
+while [ "$i" -lt 30 ]; do
+    printf '%s: ' "$i"
+    date '+%H:%M:%S'
+    nslookup $1 | grep -E 'Address|server'
+    i=$((i + 1))
+    sleep 1
+done
+}
+
+function curl_check() {
+i=0
+while [ "$i" -lt 30 ]; do
+    printf '%s: ' "$i"
+    curl -4 -sS -o /dev/null \
+        --connect-timeout 3 \
+        -w 'remote_ip=%{remote_ip} status=%{http_code}\n' \
+        https://$1/ || echo "FAILED"
+    i=$((i + 1))
+done
+}
+
+$1 $2
