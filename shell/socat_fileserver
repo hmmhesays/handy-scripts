@@ -1,11 +1,11 @@
 #!/bin/sh
 # Minimal static file server handler for socat.
-#   socat -T 10 TCP-LISTEN:8080,reuseaddr,fork EXEC:"./handler.sh /srv/www"
+#   socat -T 10 TCP-LISTEN:8080,reuseaddr,fork EXEC:"./socat_fileserver /srv/www"
 # Send "Accept: md5" or "Accept: sha256" to get the hex digest instead.
 # Needs: socat, flock (util-linux or busybox), md5sum/sha256sum. Linux only.
 
 set -f                      # no globbing (Accept: */* would expand!)
-root=${1:?usage: handler.sh <document_root>}
+root=${1:?usage: ./socat_fileserver <document_root>}
 cr=$(printf '\r')
 
 respond() {                 # status, content-type, content-length
