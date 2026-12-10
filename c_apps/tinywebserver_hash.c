@@ -35,6 +35,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <errno.h>
 #include <strings.h>
 #include <stdint.h>
 #include <signal.h>
@@ -85,15 +86,23 @@ void join_path(char *dest, const char *docroot, const char *url_path, size_t max
         snprintf(dest, maxlen, "%s/%s", docroot, url_path[0] == '/' ? url_path + 1 : url_path);
 }
 
+/* Looks up the MIME type by the file's extension (the text after the
+ * last '.' in the final path component), case-insensitively. */
 const char *get_mime_type(const char *path) {
-    if (strstr(path, ".html")) return "text/html";
-    if (strstr(path, ".css")) return "text/css";
-    if (strstr(path, ".js")) return "application/javascript";
-    if (strstr(path, ".jpg")) return "image/jpeg";
-    if (strstr(path, ".jpeg")) return "image/jpeg";
-    if (strstr(path, ".png")) return "image/png";
-    if (strstr(path, ".gif")) return "image/gif";
-    if (strstr(path, ".txt")) return "text/plain";
+    static const char *types[][2] = {
+        { "html", "text/html" },      { "htm",  "text/html" },
+        { "css",  "text/css" },       { "js",   "application/javascript" },
+        { "json", "application/json" },
+        { "jpg",  "image/jpeg" },     { "jpeg", "image/jpeg" },
+        { "png",  "image/png" },      { "gif",  "image/gif" },
+        { "svg",  "image/svg+xml" },  { "txt",  "text/plain" },
+    };
+    const char *slash = strrchr(path, '/');
+    const char *dot = strrchr(slash ? slash : path, '.');
+    if (dot) {
+        for (size_t i = 0; i < sizeof(types) / sizeof(types[0]); i++)
+            if (strcasecmp(dot + 1, types[i][0]) == 0) return types[i][1];
+    }
     return "application/octet-stream";
 }
 
@@ -296,6 +305,22 @@ static enum hash_algo requested_hash(const char *req) {
 
 /* ------------------------------------------------------------------ */
 
+/* Writes all len bytes, retrying after partial writes and EINTR.
+ * Returns 0 on success, -1 if the write failed (e.g. client gone). */
+static int write_all(int fd, const void *buf, size_t len) {
+    const char *p = buf;
+    while (len > 0) {
+        ssize_t n = write(fd, p, len);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        p += n;
+        len -= (size_t)n;
+    }
+    return 0;
+}
+
 /* Opens a regular file with a shared lock, or sends a 404 and
  * returns -1. Directories and other non-regular files count as 404. */
 static int open_locked(int client_fd, const char *fullpath) {
@@ -319,34 +344,6 @@ static int open_locked(int client_fd, const char *fullpath) {
     return fd;
 }
 
-void serve_file1(int client_fd, const char *filepath) {
-    int fd = open(filepath, O_RDONLY);
-    if (fd < 0) {
-        log_msg(stdout, "[Response] 404 %s\n", filepath);
-        dprintf(client_fd,
-            "HTTP/1.0 404 Not Found\r\nContent-Type: text/plain\r\n\r\nFile not found.\n");
-        return;
-    }
-
-    struct stat st;
-    fstat(fd, &st);
-    const char *mime = get_mime_type(filepath);
-
-    log_msg(stdout, "[Response] 200 %s (%s)\n", filepath, mime);
-
-    dprintf(client_fd,
-        "HTTP/1.0 200 OK\r\nContent-Length: %lld\r\nContent-Type: %s\r\n\r\n",
-        (long long)st.st_size, mime);
-
-    char buf[BUF_SIZE];
-    ssize_t n;
-    while ((n = read(fd, buf, BUF_SIZE)) > 0) {
-        write(client_fd, buf, n);
-    }
-
-    close(fd);
-}
-
 void serve_file(int client_fd, const char *fullpath) {
     int fd = open_locked(client_fd, fullpath);
     if (fd == -1) return;
@@ -357,7 +354,7 @@ void serve_file(int client_fd, const char *fullpath) {
 
     // Send the HTTP response header
     dprintf(client_fd, "HTTP/1.0 200 OK\r\n");
-    dprintf(client_fd, "Content-Type: text/html\r\n");
+    dprintf(client_fd, "Content-Type: %s\r\n", get_mime_type(fullpath));
     dprintf(client_fd, "Content-Length: %lld\r\n", (long long)file_size);
     dprintf(client_fd, "\r\n");
 
@@ -365,7 +362,7 @@ void serve_file(int client_fd, const char *fullpath) {
     char buffer[BUF_SIZE];
     ssize_t bytes_read;
     while ((bytes_read = read(fd, buffer, sizeof(buffer))) > 0) {
-        write(client_fd, buffer, bytes_read);
+        if (write_all(client_fd, buffer, (size_t)bytes_read) < 0) break;  // client gone
     }
 
     // Unlock the file after reading
