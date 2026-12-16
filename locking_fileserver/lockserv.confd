@@ -1,0 +1,8 @@
+# Settings for /etc/init.d/lockserve (OpenRC on Alpine Linux).
+# After a change run: rc-service lockserve restart
+
+PORT=8080
+DOCROOT=/var/lib/lockserve/public
+LOCK_DIR=/var/lib/lockserve/locks
+LOCK_TIMEOUT=10
+HEAD_TIMEOUT=10

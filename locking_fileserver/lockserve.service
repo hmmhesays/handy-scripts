@@ -1,0 +1,44 @@
+[Unit]
+Description=lockserve.sh - socat file server with x-lock-file locks
+Documentation=file:/opt/lockserve/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lockserve
+Group=lockserve
+WorkingDirectory=/opt/lockserve
+
+# Settings from the "Settings" table in README.md.
+Environment=PORT=8080
+Environment=DOCROOT=/srv/lockserve/public
+Environment=LOCK_DIR=/var/lib/lockserve/locks
+Environment=LOCK_TIMEOUT=10
+Environment=HEAD_TIMEOUT=10
+
+ExecStart=/opt/lockserve/lockserve.sh
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=10s
+
+# systemd makes /var/lib/lockserve and gives it to the service user.
+StateDirectory=lockserve
+StateDirectoryMode=0750
+# The script makes the document root if it is missing.
+ReadWritePaths=/srv/lockserve/public
+
+# The server only needs TCP and the sockets that socat makes for EXEC.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,32 @@
+#!/sbin/openrc-run
+
+# OpenRC init script for lockserve.sh (Alpine Linux).
+# Install as /etc/init.d/lockserve.
+# Settings are in /etc/conf.d/lockserve (the lockserve.confd file).
+
+name="lockserve"
+description="lockserve.sh - socat file server with x-lock-file locks"
+
+: "${PORT:=8080}"
+: "${DOCROOT:=/var/lib/lockserve/public}"
+: "${LOCK_DIR:=/var/lib/lockserve/locks}"
+: "${LOCK_TIMEOUT:=10}"
+: "${HEAD_TIMEOUT:=10}"
+export PORT DOCROOT LOCK_DIR LOCK_TIMEOUT HEAD_TIMEOUT
+
+command="/opt/lockserve/lockserve.sh"
+command_background="yes"
+command_user="lockserve:lockserve"
+pidfile="/run/lockserve.pid"
+output_log="/var/log/lockserve.log"
+error_log="/var/log/lockserve.log"
+
+depend() {
+	need net
+	after firewall
+}
+
+start_pre() {
+	checkpath --directory --owner lockserve:lockserve --mode 0755 "$DOCROOT"
+	checkpath --directory --owner lockserve:lockserve --mode 0750 "$LOCK_DIR"
+}
