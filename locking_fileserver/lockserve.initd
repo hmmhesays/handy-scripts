@@ -3,6 +3,9 @@
 # OpenRC init script for lockserve.sh (Alpine Linux).
 # Install as /etc/init.d/lockserve.
 # Settings are in /etc/conf.d/lockserve (the lockserve.confd file).
+#rc-update add lockserve default
+#rc-service lockserve start
+
 
 name="lockserve"
 description="lockserve.sh - socat file server with x-lock-file locks"
