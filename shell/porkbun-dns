@@ -3,20 +3,24 @@
 
 set -eu
 
-# Porkbun API credentials
-dns_porkbun_key="pk1_YOUR_API_KEY"
-dns_porkbun_secret="sk1_YOUR_SECRET_KEY"
+usage() {
+    echo "Usage:"
+    echo "  $0 list <domain>                 List DNS records (JSON)"
+    echo "  $0 <domain> <subdomain|@> <ip>   Create or update an A record"
+    echo "  load credentials; set -a; . /etc/letsencrypt/porkbun.ini; set +a"
+    echo "  jq '.records[] | select(.content | contains("192.168.35"))'"
+    echo "  jq '.records[] | select(.name | test("dev"; "i" ))'"
+    exit "${1:-1}"
+}
+
+# Porkbun API credentials (provided by sourced environment)
+: "${dns_porkbun_key:?ERROR: dns_porkbun_key is not set}"
+: "${dns_porkbun_secret:?ERROR: dns_porkbun_secret is not set}"
 
 api_url="https://api.porkbun.com/api/json/v3"
-
-# Usage: ./porkbun-dns.sh example.com www 192.0.2.10
-domain="${1:?Usage: $0 domain subdomain ip}"
-subdomain="${2:?Usage: $0 domain subdomain ip}"
-ip="${3:?Usage: $0 domain subdomain ip}"
-
 ttl=600
 
-# Dependencies
+# Check dependencies
 for cmd in curl jq; do
     command -v "$cmd" >/dev/null 2>&1 || {
         echo "ERROR: $cmd is required" >&2
@@ -24,16 +28,19 @@ for cmd in curl jq; do
     }
 done
 
-# Apex record uses an empty name.
-if [ "$subdomain" = "@" ]; then
-    subdomain=""
+# Argument handling
+if [ "$#" -eq 0 ]; then
+    usage
 fi
 
-# Construct fully qualified hostname for comparison.
-if [ -z "$subdomain" ]; then
-    hostname="$domain"
+if [ "$1" = "list" ]; then
+    [ "$#" -eq 2 ] || usage
+    domain="$2"
 else
-    hostname="${subdomain}.${domain}"
+    [ "$#" -eq 3 ] || usage
+    domain="$1"
+    subdomain="$2"
+    ip="$3"
 fi
 
 # Porkbun API POST helper
@@ -67,10 +74,28 @@ auth=$(jq -cn \
     --arg secret "$dns_porkbun_secret" \
     '{apikey:$key, secretapikey:$secret}')
 
-# Retrieve DNS records
+# List DNS records
+if [ "$1" = "list" ]; then
+    api_post "dns/retrieve/${domain}" "$auth"
+    exit 0
+fi
+
+# Apex record uses an empty name.
+if [ "$subdomain" = "@" ]; then
+    subdomain=""
+fi
+
+# Construct fully qualified hostname for comparison.
+if [ -z "$subdomain" ]; then
+    hostname="$domain"
+else
+    hostname="${subdomain}.${domain}"
+fi
+
+# Retrieve DNS records.
 records=$(api_post "dns/retrieve/${domain}" "$auth")
 
-# Find all matching A records
+# Find all matching A records.
 matching_records=$(printf '%s' "$records" | jq -c \
     --arg name "$hostname" \
     '.records[] | select(.type == "A" and .name == $name)')
@@ -79,7 +104,7 @@ record_id=""
 record_found=0
 old_ip=""
 
-# Loop through every matching A record
+# Check every matching A record.
 if [ -n "$matching_records" ]; then
     while IFS= read -r record; do
         record_found=1
@@ -120,7 +145,7 @@ if [ "$record_found" -eq 0 ]; then
 
 else
 
-    # Matching A records exist but none have the desired IP.
+    # Matching records exist but none have the desired IP.
     echo "Updating A record: ${hostname}"
     echo "  Old IP: $old_ip"
     echo "  New IP: $ip"
